@@ -792,15 +792,25 @@ impl<'a, 'b, E: std::error::Error + Sync + Send + 'static, H: Raur<Err = E> + Sy
         repo_targ: Option<&str>,
         dep: &Depend,
     ) -> Option<(&str, &srcinfo::Srcinfo, &srcinfo::Package)> {
-        for repo in &self.repos {
-            if repo_targ.is_some() && Some(repo.name) != repo_targ {
-                continue;
-            }
+        let nover = self.flags.contains(Flags::NO_DEP_VERSION);
+        let repos = self
+            .repos
+            .iter()
+            .filter(|repo| repo_targ.is_none() || Some(repo.name) == repo_targ);
 
+        for repo in repos.clone() {
             for base in &repo.pkgs {
-                if let Some(pkg) =
-                    base.which_satisfies_dep(dep, self.flags.contains(Flags::NO_DEP_VERSION))
+                if let Some(pkg) = base.pkg(dep.name())
+                    && (*base, pkg).satisfies_dep(dep, nover)
                 {
+                    return Some((repo.name, base, pkg));
+                }
+            }
+        }
+
+        for repo in repos {
+            for base in &repo.pkgs {
+                if let Some(pkg) = base.which_satisfies_dep(dep, nover) {
                     return Some((repo.name, base, base.pkg(pkg).unwrap()));
                 }
             }
@@ -2054,5 +2064,57 @@ mod tests {
     async fn test_target_flags() {
         let TestActions { targets, .. } = resolve(&["discord-canary"], Flags::new()).await;
         assert_eq!(targets, vec!["discord-canary"]);
+    }
+
+    #[tokio::test]
+    async fn test_pkgbuild_repo_prefers_exact_name_over_provides() {
+        let raur = raur();
+        let alpm = alpm();
+        let mut cache = HashSet::new();
+
+        let foo_git: srcinfo::Srcinfo = "\
+pkgbase = foo-git
+\tpkgver = 2
+\tpkgrel = 1
+\tarch = any
+\tprovides = foo=2
+pkgname = foo-git
+"
+        .parse()
+        .unwrap();
+        let foo: srcinfo::Srcinfo = "\
+pkgbase = foo
+\tpkgver = 1
+\tpkgrel = 1
+\tarch = any
+pkgname = foo
+"
+        .parse()
+        .unwrap();
+
+        let repos = vec![
+            PkgbuildRepo {
+                name: "repo1",
+                pkgs: vec![&foo_git],
+            },
+            PkgbuildRepo {
+                name: "repo2",
+                pkgs: vec![&foo],
+            },
+        ];
+
+        let handle = Resolver::new(&alpm, &mut cache, &raur, Flags::new()).pkgbuild_repos(repos);
+
+        let (repo, _, pkg) = handle
+            .find_pkgbuild_repo_dep(None, &Depend::new("foo"))
+            .unwrap();
+        assert_eq!(repo, "repo2");
+        assert_eq!(pkg.pkgname, "foo");
+
+        let (repo, _, pkg) = handle
+            .find_pkgbuild_repo_dep(None, &Depend::new("foo>=2"))
+            .unwrap();
+        assert_eq!(repo, "repo1");
+        assert_eq!(pkg.pkgname, "foo-git");
     }
 }
